@@ -18,6 +18,8 @@ class BacktestSummary:
     profit_factor: float
     trade_count: int
     final_equity: float
+    buy_hold_return_pct: float
+    buy_hold_mdd_pct: float
     equity_df: pd.DataFrame
     trades_df: pd.DataFrame
 
@@ -45,9 +47,9 @@ def run_backtest(
     - 精算台股手續費折扣、最低 20 元低消及證交稅（ETF 0.1% / 普通股 0.3%）
     """
     if df is None or len(df) < 35:
-        empty_eq = pd.DataFrame(columns=["date", "equity", "drawdown_pct"])
+        empty_eq = pd.DataFrame(columns=["date", "equity", "buy_hold_equity", "drawdown_pct"])
         empty_tr = pd.DataFrame()
-        return BacktestSummary(0.0, 0.0, 0.0, 0.0, 0.0, 0, initial_capital, empty_eq, empty_tr)
+        return BacktestSummary(0.0, 0.0, 0.0, 0.0, 0.0, 0, initial_capital, 0.0, 0.0, empty_eq, empty_tr)
 
     rets = df["Close"].pct_change().dropna().tail(30)
     ann_vol = float(rets.std() * np.sqrt(252) * 100.0) if len(rets) >= 5 else 25.0
@@ -81,6 +83,15 @@ def run_backtest(
     equity_rows = []
     trades = []
     peak_equity = float(initial_capital)
+
+    # 計算同期 Buy & Hold（第 lookback 日開盤買進並持有至期末）
+    bh_idx = min(lookback, len(ind) - 1)
+    bh_entry = opens[bh_idx]
+    bh_max_shares = int(initial_capital // (bh_entry * (1.0 + 0.001425 * fee_discount))) if bh_entry > 0 else 0
+    bh_shares = (bh_max_shares // 1000) * 1000 if bh_max_shares >= 1000 else bh_max_shares
+    bh_cash = float(initial_capital) - (bh_shares * bh_entry + _calc_fee(bh_shares * bh_entry, fee_discount, min_fee)) if bh_shares > 0 else float(initial_capital)
+    bh_peak = float(initial_capital)
+    bh_mdd = 0.0
 
     for i in range(len(ind)):
         dt = dates[i]
@@ -144,10 +155,20 @@ def run_backtest(
         cur_equity = cash + shares * closes[i]
         peak_equity = max(peak_equity, cur_equity)
         dd_pct = ((cur_equity - peak_equity) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
+
+        if i < bh_idx:
+            bh_eq = float(initial_capital)
+        else:
+            bh_eq = bh_cash + bh_shares * closes[i]
+        bh_peak = max(bh_peak, bh_eq)
+        bh_dd = ((bh_eq - bh_peak) / bh_peak) * 100.0 if bh_peak > 0 else 0.0
+        bh_mdd = min(bh_mdd, bh_dd)
+
         equity_rows.append(
             {
                 "date": dt.strftime("%Y-%m-%d"),
                 "equity": round(cur_equity, 0),
+                "buy_hold_equity": round(bh_eq, 0),
                 "drawdown_pct": round(dd_pct, 2),
             }
         )
@@ -211,6 +232,9 @@ def run_backtest(
         win_rate = 0.0
         pf = 0.0
 
+    final_bh_equity = float(equity_df["buy_hold_equity"].iloc[-1]) if not equity_df.empty else initial_capital
+    bh_ret = ((final_bh_equity - initial_capital) / initial_capital) * 100.0
+
     return BacktestSummary(
         total_return_pct=round(total_ret, 2),
         cagr_pct=round(cagr, 2),
@@ -219,6 +243,8 @@ def run_backtest(
         profit_factor=round(pf, 2),
         trade_count=len(trades_df),
         final_equity=round(final_equity, 0),
+        buy_hold_return_pct=round(bh_ret, 2),
+        buy_hold_mdd_pct=round(bh_mdd, 2),
         equity_df=equity_df,
         trades_df=trades_df,
     )

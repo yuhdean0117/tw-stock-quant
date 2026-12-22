@@ -357,3 +357,29 @@ def batch_fetch_history(
             time.sleep(pause_sec)
 
     return results
+
+
+def fetch_taiex_summary(cache_db: MarketCacheDB) -> dict | None:
+    """抓取加權指數 (^TWII) 判斷大盤多空環境"""
+    df = fetch_history_with_cache("^TWII", cache_db, period="6mo")
+    if df is None or len(df) < 20:
+        return None
+    ma20 = df["Close"].rolling(20, min_periods=1).mean()
+    low9 = df["Low"].rolling(9, min_periods=1).min()
+    high9 = df["High"].rolling(9, min_periods=1).max()
+    rsv_s = ((df["Close"] - low9) / (high9 - low9).replace(0, float("nan")) * 100.0).fillna(50.0)
+    k_val, d_val = 50.0, 50.0
+    for rsv in rsv_s:
+        k_val = (2.0 / 3.0) * k_val + (1.0 / 3.0) * float(rsv)
+        d_val = (2.0 / 3.0) * d_val + (1.0 / 3.0) * k_val
+    last_c = float(df["Close"].iloc[-1])
+    last_ma20 = float(ma20.iloc[-1])
+    ma20_up = last_ma20 >= float(ma20.iloc[-2])
+    return {
+        "close": round(last_c, 2),
+        "ma20": round(last_ma20, 2),
+        "ma20_up": ma20_up,
+        "k9": round(k_val, 1),
+        "d9": round(d_val, 1),
+        "is_bull": last_c >= last_ma20,
+    }

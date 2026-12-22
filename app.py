@@ -11,6 +11,7 @@ from data_provider import (
     batch_fetch_history,
     fetch_etf_nav_map,
     fetch_history_with_cache,
+    fetch_taiex_summary,
     fetch_tw_universe,
 )
 from strategy_engine import analyze_asset_snapshot
@@ -34,9 +35,9 @@ def get_universe(force: bool = False) -> list[dict]:
     return fetch_tw_universe(cache_db, force_refresh=force)
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def get_etf_nav_cache() -> dict:
-    return fetch_etf_nav_map()
+@st.cache_data(ttl=300, show_spinner=False)
+def get_taiex_banner() -> dict | None:
+    return fetch_taiex_summary(cache_db)
 
 
 def find_candidates(universe: list[dict], query: str) -> list[dict]:
@@ -57,15 +58,38 @@ with st.sidebar:
     min_fee = st.number_input("單筆最低手續費 (元)", min_value=0.0, max_value=100.0, value=20.0, step=1.0)
     if st.button("更新台股清單快取", icon=":material/sync:", width="stretch"):
         get_universe.clear()
-        get_etf_nav_cache.clear()
+        get_taiex_banner.clear()
         fetch_tw_universe(cache_db, force_refresh=True)
         st.rerun()
     st.caption("僅供量化研究與系統開發驗證，不構成任何投資建議。")
 
 universe = get_universe()
-nav_cache = get_etf_nav_cache()
+nav_cache = fetch_etf_nav_map()
+taiex = get_taiex_banner()
 
-st.title("台股全市場量化區間與回測系統", anchor=False)
+with st.container(horizontal=True, vertical_alignment="center"):
+    st.title("台股全市場量化區間與回測系統", anchor=False)
+    with st.popover("白話小教室", icon=":material/help:"):
+        st.markdown(
+            "- **賺賠比**：預估可賺的空間 ÷ 跌破停損會賠的距離，**大於 1.5** 比較划算。\n"
+            "- **ETF 折溢價**：買價跟真實淨值的差距，溢價過高代表買貴了，先等它降溫。\n"
+            "- **MDD (最大回撤)**：歷史回測中從最高點跌到最低點的最大虧損幅度。\n"
+            "- **無未來函數回測**：嚴格模擬「今天收盤看到訊號 → 明天開盤才買賣」，絕不偷看未來價格。"
+        )
+
+if taiex:
+    kd_txt = f"9日 K={taiex['k9']} / D={taiex['d9']}"
+    if taiex["is_bull"]:
+        st.success(
+            f"加權指數 {taiex['close']:,.2f} 點（站上月線 {taiex['ma20']:,.2f}，{kd_txt}）— 大盤偏多，可依各股區間積極操作",
+            icon=":material/trending_up:",
+        )
+    else:
+        st.warning(
+            f"加權指數 {taiex['close']:,.2f} 點（低於月線 {taiex['ma20']:,.2f}，{kd_txt}）— 大盤偏防禦，建議縮減部位、嚴守停損",
+            icon=":material/shield:",
+        )
+
 st.caption(f"已載入 {len(universe):,} 檔上市／上櫃普通股與 ETF（已排除權證與下市標的）")
 
 tab_scan, tab_diag, tab_bt = st.tabs(
@@ -194,7 +218,13 @@ with tab_scan:
 # ==========================================
 with tab_diag:
     with st.container(horizontal=True, vertical_alignment="bottom"):
-        q_diag = st.text_input("輸入台股代號或名稱", value="2330", placeholder="例如：2330、台積電、00685L、00878、6488", key="diag_query")
+        q_diag = st.text_input(
+            "輸入台股代號或名稱（支援網址 ?diag_query=代號 分享）",
+            value="2330",
+            placeholder="例如：2330、台積電、00685L、00878、6488",
+            key="diag_query",
+            bind="query-params",
+        )
         lb_diag = st.segmented_control("觀察天數", ["自動", "25日", "35日", "45日", "60日"], default="自動", required=True, key="diag_lb")
 
     cands = find_candidates(universe, q_diag)
@@ -224,6 +254,23 @@ with tab_diag:
                     st.metric("便宜買區", f"{res['buy_range']} 元", border=True)
                     st.metric("分批停利區", f"{res['sell_range']} 元", border=True)
                     st.metric("保命停損線", f"{res['stop_loss']:.2f} 元", border=True)
+
+            with st.expander("買幾張才不會賠過頭？（以損定量試算）", icon=":material/calculate:"):
+                with st.container(horizontal=True, vertical_alignment="bottom"):
+                    total_fund = st.number_input("可用總資金 (元)", min_value=10_000, max_value=100_000_000, value=500_000, step=50_000, key="ps_fund")
+                    max_risk_pct = st.number_input("單筆最大可接受虧損 (%)", min_value=0.5, max_value=10.0, value=2.0, step=0.5, key="ps_risk")
+                risk_budget = total_fund * (max_risk_pct / 100.0)
+                buy_mid = float(res["buy_range"].split("～")[1].strip())
+                sl_val = float(res["stop_loss"])
+                per_share_risk = max(0.01, buy_mid - sl_val)
+                max_shares = int(risk_budget // per_share_risk)
+                aff_shares = int(total_fund // max(buy_mid, 0.01))
+                rec_shares = min(max_shares, aff_shares)
+                rec_lots = rec_shares // 1000
+                st.info(
+                    f"若以買進區上緣 **{buy_mid:.2f} 元** 進場、跌破 **{sl_val:.2f} 元** 停損（每股風險 {per_share_risk:.2f} 元），"
+                    f"在單筆虧損上限 **NT$ {round(risk_budget):,}** 下：建議最多買進 **{rec_lots} 張**（約 **{rec_shares:,} 股**，需資金 NT$ {round(rec_shares * buy_mid):,} 元）。"
+                )
 
             chart_src = res["ind_df"].tail(60).reset_index()
             chart_src["date"] = chart_src["Date"].dt.strftime("%Y-%m-%d")
@@ -258,8 +305,15 @@ with tab_diag:
 with tab_bt:
     with st.container(horizontal=True, vertical_alignment="bottom"):
         q_bt = st.text_input("回測標的代號或名稱", value="00685L", key="bt_query")
+        bt_view = st.segmented_control(
+            "檢視方式",
+            ["單一策略詳細", "雙策略 A vs B 並排 PK"],
+            default="雙策略 A vs B 並排 PK",
+            required=True,
+            key="bt_view",
+        )
         bt_mode = st.segmented_control(
-            "回測策略模式",
+            "單一策略模式",
             ["A: 區間＋趨勢組合", "B: 突破動能策略"],
             default="A: 區間＋趨勢組合",
             required=True,
@@ -278,45 +332,117 @@ with tab_bt:
     else:
         bt_target = bt_cands[0]
         df_bt = fetch_history_with_cache(bt_target["ticker"], cache_db, period=bt_period, force_refresh=(bt_period == "2y"))
-        summary = run_backtest(
-            df_bt,
-            bt_target["code"],
-            bt_target["name"],
-            strategy_mode=bt_mode,
-            initial_capital=float(init_cap),
-            fee_discount=float(fee_discount),
-            min_fee=float(min_fee),
-            vol_mult=float(vol_mult),
-            trail_stop_pct=float(trail_pct) / 100.0,
-        )
-
         st.caption(f"回測標的：{bt_target['code']} {bt_target['name']}（嚴格採用 T 日收盤訊號 → T+1 日開盤撮合，含 10% 漲跌停保護與稅費）")
-        with st.container(horizontal=True):
-            st.metric("總報酬率", f"{summary.total_return_pct:+.2f}%", border=True)
-            st.metric("年化報酬 (CAGR)", f"{summary.cagr_pct:+.2f}%", border=True)
-            st.metric("勝率", f"{summary.win_rate_pct:.1f}%", border=True)
-            st.metric("最大回撤 (MDD)", f"{summary.max_drawdown_pct:.2f}%", border=True)
-            st.metric("獲利因子 / 交易次數", f"{summary.profit_factor:.2f} / {summary.trade_count} 次", border=True)
 
-        if not summary.equity_df.empty:
-            st.echarts_chart(
-                {
-                    "tooltip": {"trigger": "axis"},
-                    "legend": {"data": ["帳戶淨值", "回撤%"]},
-                    "dataset": {"source": summary.equity_df},
-                    "xAxis": {"type": "category"},
-                    "yAxis": [{"type": "value", "scale": True}, {"type": "value", "name": "回撤%"}],
-                    "dataZoom": [{"type": "inside"}, {"type": "slider"}],
-                    "series": [
-                        {"name": "帳戶淨值", "type": "line", "encode": {"x": "date", "y": "equity"}, "showSymbol": False},
-                        {"name": "回撤%", "type": "line", "yAxisIndex": 1, "encode": {"x": "date", "y": "drawdown_pct"}, "showSymbol": False},
-                    ],
-                },
-                height=320,
-                alt=f"{bt_target['code']} 歷史回測權益曲線與回撤走勢",
+        if bt_view == "雙策略 A vs B 並排 PK":
+            sum_a = run_backtest(
+                df_bt, bt_target["code"], bt_target["name"], strategy_mode="A: 區間＋趨勢組合",
+                initial_capital=float(init_cap), fee_discount=float(fee_discount), min_fee=float(min_fee),
+            )
+            sum_b = run_backtest(
+                df_bt, bt_target["code"], bt_target["name"], strategy_mode="B: 突破動能策略",
+                initial_capital=float(init_cap), fee_discount=float(fee_discount), min_fee=float(min_fee),
+                vol_mult=float(vol_mult), trail_stop_pct=float(trail_pct) / 100.0,
+            )
+            pk_df = pd.DataFrame(
+                [
+                    {
+                        "策略方案": "模式 A：區間＋趨勢組合",
+                        "總報酬率%": sum_a.total_return_pct,
+                        "年化報酬%": sum_a.cagr_pct,
+                        "勝率%": sum_a.win_rate_pct,
+                        "最大回撤(MDD)%": sum_a.max_drawdown_pct,
+                        "獲利因子": sum_a.profit_factor,
+                        "交易次數": sum_a.trade_count,
+                    },
+                    {
+                        "策略方案": "模式 B：突破動能策略",
+                        "總報酬率%": sum_b.total_return_pct,
+                        "年化報酬%": sum_b.cagr_pct,
+                        "勝率%": sum_b.win_rate_pct,
+                        "最大回撤(MDD)%": sum_b.max_drawdown_pct,
+                        "獲利因子": sum_b.profit_factor,
+                        "交易次數": sum_b.trade_count,
+                    },
+                    {
+                        "策略方案": "基準：買進持有不動 (Buy & Hold)",
+                        "總報酬率%": sum_a.buy_hold_return_pct,
+                        "年化報酬%": None,
+                        "勝率%": None,
+                        "最大回撤(MDD)%": sum_a.buy_hold_mdd_pct,
+                        "獲利因子": None,
+                        "交易次數": 1,
+                    },
+                ]
+            )
+            st.dataframe(pk_df, hide_index=True, alt=f"{bt_target['code']} 雙策略與買進持有績效比較表")
+
+            if not sum_a.equity_df.empty and not sum_b.equity_df.empty:
+                merged_eq = pd.DataFrame(
+                    {
+                        "date": sum_a.equity_df["date"],
+                        "策略A淨值": sum_a.equity_df["equity"],
+                        "策略B淨值": sum_b.equity_df["equity"],
+                        "買進持有淨值": sum_a.equity_df["buy_hold_equity"],
+                    }
+                )
+                st.echarts_chart(
+                    {
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"data": ["策略A淨值", "策略B淨值", "買進持有淨值"]},
+                        "dataset": {"source": merged_eq},
+                        "xAxis": {"type": "category"},
+                        "yAxis": {"type": "value", "scale": True},
+                        "dataZoom": [{"type": "inside"}, {"type": "slider"}],
+                        "series": [
+                            {"name": "策略A淨值", "type": "line", "encode": {"x": "date", "y": "策略A淨值"}, "showSymbol": False},
+                            {"name": "策略B淨值", "type": "line", "encode": {"x": "date", "y": "策略B淨值"}, "showSymbol": False},
+                            {"name": "買進持有淨值", "type": "line", "encode": {"x": "date", "y": "買進持有淨值"}, "showSymbol": False, "lineStyle": {"type": "dashed"}},
+                        ],
+                    },
+                    height=340,
+                    alt=f"{bt_target['code']} 策略A、策略B與買進持有淨值比較曲線",
+                )
+        else:
+            summary = run_backtest(
+                df_bt,
+                bt_target["code"],
+                bt_target["name"],
+                strategy_mode=bt_mode,
+                initial_capital=float(init_cap),
+                fee_discount=float(fee_discount),
+                min_fee=float(min_fee),
+                vol_mult=float(vol_mult),
+                trail_stop_pct=float(trail_pct) / 100.0,
             )
 
-        if not summary.trades_df.empty:
-            st.dataframe(summary.trades_df, hide_index=True, alt=f"{bt_target['code']} 回測逐筆交易明細")
-        else:
-            st.info("此期間內未觸發完整買賣交易。")
+            with st.container(horizontal=True):
+                st.metric("總報酬率", f"{summary.total_return_pct:+.2f}%", delta=f"vs 死抱 {summary.total_return_pct - summary.buy_hold_return_pct:+.2f}%", border=True)
+                st.metric("同期買進持有", f"{summary.buy_hold_return_pct:+.2f}%", border=True)
+                st.metric("勝率", f"{summary.win_rate_pct:.1f}%", border=True)
+                st.metric("最大回撤 (MDD)", f"{summary.max_drawdown_pct:.2f}%", border=True)
+                st.metric("獲利因子 / 交易次數", f"{summary.profit_factor:.2f} / {summary.trade_count} 次", border=True)
+
+            if not summary.equity_df.empty:
+                st.echarts_chart(
+                    {
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"data": ["策略淨值", "買進持有淨值", "回撤%"]},
+                        "dataset": {"source": summary.equity_df},
+                        "xAxis": {"type": "category"},
+                        "yAxis": [{"type": "value", "scale": True}, {"type": "value", "name": "回撤%"}],
+                        "dataZoom": [{"type": "inside"}, {"type": "slider"}],
+                        "series": [
+                            {"name": "策略淨值", "type": "line", "encode": {"x": "date", "y": "equity"}, "showSymbol": False},
+                            {"name": "買進持有淨值", "type": "line", "encode": {"x": "date", "y": "buy_hold_equity"}, "showSymbol": False, "lineStyle": {"type": "dashed"}},
+                            {"name": "回撤%", "type": "line", "yAxisIndex": 1, "encode": {"x": "date", "y": "drawdown_pct"}, "showSymbol": False},
+                        ],
+                    },
+                    height=320,
+                    alt=f"{bt_target['code']} 歷史回測權益曲線與買進持有對照",
+                )
+
+            if not summary.trades_df.empty:
+                st.dataframe(summary.trades_df, hide_index=True, alt=f"{bt_target['code']} 回測逐筆交易明細")
+            else:
+                st.info("此期間內未觸發完整買賣交易。")
