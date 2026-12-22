@@ -1,0 +1,6 @@
+streamlit>=1.57
+yfinance
+pandas
+numpy
+requests
+urllib3
