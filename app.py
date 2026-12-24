@@ -14,6 +14,7 @@ from data_provider import (
     fetch_taiex_summary,
     fetch_tw_universe,
 )
+from news_analyzer import get_asset_news_report
 from strategy_engine import analyze_asset_snapshot
 
 st.set_page_config(
@@ -40,6 +41,11 @@ def get_taiex_banner() -> dict | None:
     return fetch_taiex_summary(cache_db)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_news(code: str, name: str, ticker: str) -> dict:
+    return get_asset_news_report(code, name, ticker)
+
+
 def find_candidates(universe: list[dict], query: str) -> list[dict]:
     q = query.strip().upper()
     if not q:
@@ -59,6 +65,7 @@ with st.sidebar:
     if st.button("更新台股清單快取", icon=":material/sync:", width="stretch"):
         get_universe.clear()
         get_taiex_banner.clear()
+        get_cached_news.clear()
         fetch_tw_universe(cache_db, force_refresh=True)
         st.rerun()
     st.caption("僅供量化研究與系統開發驗證，不構成任何投資建議。")
@@ -254,6 +261,66 @@ with tab_diag:
                     st.metric("便宜買區", f"{res['buy_range']} 元", border=True)
                     st.metric("分批停利區", f"{res['sell_range']} 元", border=True)
                     st.metric("保命停損線", f"{res['stop_loss']:.2f} 元", border=True)
+
+            news_report = get_cached_news(target["code"], target["name"], target["ticker"])
+            if res["sig_range_buy"] and news_report["is_bearish_warning"]:
+                st.error(
+                    f"技術面雖已進入便宜買區，但近即時新聞情緒偏空（綜合分數 {news_report['combined_score']:+d}），建議先等止跌訊號出現再分批進場，避免接刀！",
+                    title="防接刀風險提醒",
+                    icon=":material/warning:",
+                )
+            elif news_report["overall_level"] == "positive":
+                st.success(
+                    f"新聞面判讀：**{news_report['overall_label']}**（國內 {news_report['tw_score']:+d} ／ 國際 {news_report['intl_score']:+d}）",
+                    icon=":material/newspaper:",
+                )
+            elif news_report["overall_level"] == "negative":
+                st.warning(
+                    f"新聞面判讀：**{news_report['overall_label']}**（國內 {news_report['tw_score']:+d} ／ 國際 {news_report['intl_score']:+d}），操作宜偏保守",
+                    icon=":material/newspaper:",
+                )
+            else:
+                st.info(
+                    f"新聞面判讀：**{news_report['overall_label']}**（國內 {news_report['tw_score']:+d} ／ 國際 {news_report['intl_score']:+d}）",
+                    icon=":material/newspaper:",
+                )
+
+            with st.expander("國內外即時財經新聞與情緒判讀", icon=":material/newspaper:"):
+                col_tw, col_intl = st.columns(2)
+                with col_tw:
+                    st.markdown("**國內相關新聞**")
+                    if news_report["tw_news"]:
+                        df_tw_news = pd.DataFrame(news_report["tw_news"])[["情緒", "published", "source", "title", "link"]]
+                        st.dataframe(
+                            df_tw_news,
+                            hide_index=True,
+                            column_config={
+                                "published": "時間",
+                                "source": "來源",
+                                "title": "新聞標題",
+                                "link": st.column_config.LinkColumn("連結", display_text="閱讀"),
+                            },
+                            alt=f"{res['title']} 國內相關財經新聞",
+                        )
+                    else:
+                        st.caption("暫無相關國內新聞")
+                with col_intl:
+                    st.markdown("**國際美股與總經新聞**")
+                    if news_report["intl_news"]:
+                        df_intl_news = pd.DataFrame(news_report["intl_news"])[["情緒", "published", "source", "title", "link"]]
+                        st.dataframe(
+                            df_intl_news,
+                            hide_index=True,
+                            column_config={
+                                "published": "時間",
+                                "source": "來源",
+                                "title": "新聞標題",
+                                "link": st.column_config.LinkColumn("連結", display_text="閱讀"),
+                            },
+                            alt=f"{res['title']} 國際美股與總經新聞",
+                        )
+                    else:
+                        st.caption("暫無相關國際新聞")
 
             with st.expander("買幾張才不會賠過頭？（以損定量試算）", icon=":material/calculate:"):
                 with st.container(horizontal=True, vertical_alignment="bottom"):
